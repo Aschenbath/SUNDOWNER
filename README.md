@@ -106,6 +106,13 @@ npm run capture:readme
 - Normal photo walls (including Unsorted/album walls) omit confirmed long-lived failures on their next list refresh. Explicit search still includes them for retry/recovery; records, file bytes, albums, storage totals, pagination and recycle-bin behavior are not deleted or rewritten. A real successful 200/206 image response, including a usable preview, clears the state; after refreshing the list the photo returns. Hidden files are not periodically probed: recovery must be observed through search/manual access. This is a display rule, not a claim that 404s are irreversible.
 - The dashboard requests `photoAvailability=true` on paginated lists; the server annotates only that page using at most eight concurrent key reads, never a KV scan or an upstream download. The tradeoff is an extra state lookup per photo read/list entry. Writes occur only on first failure, aged confirmation, or recovery; availability-store failures leave photos visible and do not fail downloads. KV consistency can delay propagation across devices. Tests cover KV-only, D1-only and hybrid persistence, 14-day boundaries, recovery, access checks, list pagination, and synthetic desktop/mobile wall/search behavior; no historical 404 times are inferred or production photos deleted.
 
+### Saving and file identity
+
+- Mind settings are saved from the submitted snapshot. Responses from earlier messages or reads cannot replace a newer local save, and an open settings draft survives background refreshes and earlier save completions. Saving remains immediate in the interface, with the request queued in the background. An unchanged draft closes silently without sending a request.
+- Library indexing, album and playlist membership, covers and favourites preserve whitespace inside file IDs. Files such as `music/01  track.mp3` and `music/01 track.mp3` remain separate even when their display titles are normalized. Previously collapsed assignments cannot be reconstructed automatically; add the affected files again.
+- Album and playlist cache invalidation prevents an older in-flight read from refilling the cache after a mutation in the same runtime instance. Tracking is isolated per KV namespace and released after active operations finish. This does not change KV consistency between runtime instances.
+- Behaviour regressions are covered by `mindState`, `mediaCollectionState`, `albumsStore`, `playlistsStore` and `apiCache` tests, including queued responses and both KV and hybrid D1 storage.
+
 ## Storage Model
 
 Cloudflare binding names are part of the project contract:
@@ -196,6 +203,8 @@ Run the local Node/Docker-compatible runtime:
 ```bash
 npm run start:docker
 ```
+
+The command uses the Node 22 executable on `PATH` and listens on `8787` by default; set `PORT` to select another port. The container sets `PORT=8080` to match its exposed port and the Compose mapping. Both `/health` and `/health.html` return `OK` for GET, support HEAD, and reject other methods. `localServerRuntime` tests launch an isolated Node service to verify this routing and the port configuration.
 
 Or run the container:
 

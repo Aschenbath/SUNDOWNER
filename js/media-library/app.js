@@ -672,7 +672,7 @@ function loadStringRecord(key) {
   return Object.fromEntries(
     Object.entries(value)
       .map(([entryKey, entryValue]) => {
-        const normalizedKey = normalizeText(entryKey);
+        const normalizedKey = normalizeFileId(entryKey);
         if (Array.isArray(entryValue)) {
           const normalized = entryValue.map((v) => normalizeText(v)).filter(Boolean);
           return [normalizedKey, normalized.length ? normalized : null];
@@ -691,7 +691,7 @@ function loadAlbumCoverRecord() {
   }
   return Object.fromEntries(
     Object.entries(value)
-      .map(([albumName, itemKey]) => [normalizeAlbumKey(albumName), normalizeText(itemKey)])
+      .map(([albumName, itemKey]) => [normalizeAlbumKey(albumName), normalizeFileId(itemKey)])
       .filter(([albumName, itemKey]) => albumName && itemKey)
   );
 }
@@ -3286,6 +3286,10 @@ function normalizeText(value) {
   return String(value || '').replace(/\s+/g, ' ').trim();
 }
 
+function normalizeFileId(value) {
+  return String(value ?? '').trim();
+}
+
 function buildMediaSourceSignature(item) {
   return [
     normalizeText(item?.id),
@@ -3511,7 +3515,7 @@ function hashString(value) {
 }
 
 function getPersistentItemKey(item) {
-  return normalizeText(item?.sourceId || item?.id || '');
+  return normalizeFileId(item?.sourceId || item?.id || '');
 }
 
 function isSameRecord(left, right) {
@@ -3523,7 +3527,7 @@ function isSameRecord(left, right) {
 
 function getStoredAlbumCoverKey(albumName) {
   const albumKey = normalizeAlbumKey(albumName);
-  return albumKey ? normalizeText(state.albumCovers[albumKey] || '') : '';
+  return albumKey ? normalizeFileId(state.albumCovers[albumKey] || '') : '';
 }
 
 function findAlbumCoverItem(albumName, items) {
@@ -5147,11 +5151,17 @@ function createMindSettingsDraft(settings = {}) {
   };
 }
 
-function applyMindState(payload) {
+function applyMindState(payload, { updateSettings = !state.mindSettingsBusy } = {}) {
   const stickyMessages = mindVisitStickyMessages.slice();
-  state.mindSettings = normalizeMindSettings(payload?.settings || {});
-  state.mindSettingsDraft = createMindSettingsDraft(state.mindSettings);
-  persistMindSettings(state.mindSettings);
+  // Message responses can precede a queued settings save or arrive while its
+  // editor is open. Keep optimistic settings and active drafts in those cases.
+  if (updateSettings) {
+    state.mindSettings = normalizeMindSettings(payload?.settings || {});
+    if (!state.mindSettingsOpen) {
+      state.mindSettingsDraft = createMindSettingsDraft(state.mindSettings);
+    }
+    persistMindSettings(state.mindSettings);
+  }
   state.mindMessages = sortMindMessages(safeArray(payload?.messages)
     .map((message) => normalizeMindMessage(message, {
       forceRight: isMindMessageStickyForVisit(message, stickyMessages)
@@ -5181,9 +5191,12 @@ async function loadMindState({ forceRender = false, mirrorAfterLoad = false } = 
     return mindStatePromise;
   }
   state.mindLoading = true;
+  const settingsAtRequestStart = state.mindSettings;
   mindStatePromise = fetchJson('/api/manage/mind')
     .then((payload) => {
-      applyMindState(payload);
+      applyMindState(payload, {
+        updateSettings: !state.mindSettingsBusy && state.mindSettings === settingsAtRequestStart
+      });
       state.mindLastLoadedAt = Date.now();
       return payload;
     })
@@ -5316,6 +5329,14 @@ async function saveMindSettings() {
   const previousSettings = normalizeMindSettings(state.mindSettings);
   const attemptedDraft = createMindSettingsDraft(state.mindSettingsDraft);
   const optimisticSettings = normalizeMindSettings(state.mindSettingsDraft);
+  if (isSameRecord(previousSettings, optimisticSettings)) {
+    state.mindSettingsDraft = createMindSettingsDraft(previousSettings);
+    state.mindSettingsOpen = false;
+    if (refs.root) {
+      render();
+    }
+    return;
+  }
   state.mindSettings = optimisticSettings;
   state.mindSettingsDraft = createMindSettingsDraft(optimisticSettings);
   persistMindSettings(state.mindSettings);
@@ -5327,12 +5348,14 @@ async function saveMindSettings() {
   try {
     const payload = await enqueueMindMutation(() => postJson('/api/manage/mind', {
       action: 'update-settings',
-      settings: state.mindSettingsDraft
+      settings: optimisticSettings
     }));
-    applyMindState(payload);
+    applyMindState(payload, { updateSettings: true });
   } catch (error) {
     state.mindSettings = previousSettings;
-    state.mindSettingsDraft = attemptedDraft;
+    if (!state.mindSettingsOpen) {
+      state.mindSettingsDraft = attemptedDraft;
+    }
     persistMindSettings(state.mindSettings);
     state.mindSettingsOpen = true;
     showToast(error.message || 'Failed to save Mind settings');
@@ -7075,7 +7098,7 @@ function resolvePhotoFullPreviewUrl(fileId, mimeType) {
 
 function buildIndexedMediaItem(record, domLookup, index) {
   const metadata = record && typeof record === 'object' ? (record.metadata || {}) : {};
-  const fileId = normalizeText(record?.name || record?.id || '');
+  const fileId = normalizeFileId(record?.name || record?.id || '');
   if (!fileId) {
     return null;
   }
@@ -7241,7 +7264,7 @@ async function fetchIndexedMediaItems(domItems, cachedMediaPayload = null) {
 
   scheduleDeferredStartupTask(async () => {
     const files = [...firstFiles];
-    const seenFileIds = new Set(firstFiles.map((file) => normalizeText(file?.name || file?.id)).filter(Boolean));
+    const seenFileIds = new Set(firstFiles.map((file) => normalizeFileId(file?.name || file?.id)).filter(Boolean));
     let start = firstReturnedCount;
     let totalCount = firstTotalCount;
     let pagingFailed = false;
@@ -7256,7 +7279,7 @@ async function fetchIndexedMediaItems(domItems, cachedMediaPayload = null) {
         }
         let addedCount = 0;
         pageFiles.forEach((file) => {
-          const fileId = normalizeText(file?.name || file?.id);
+          const fileId = normalizeFileId(file?.name || file?.id);
           if (fileId && seenFileIds.has(fileId)) {
             return;
           }
@@ -7343,7 +7366,7 @@ function syncAlbumAssignments(items = getAllItems(), { pruneMissing = false } = 
   );
 
   const nextAssignments = Object.fromEntries(
-    Object.entries(state.albumAssignments).filter(([itemKey]) => validKeys.has(normalizeText(itemKey)))
+    Object.entries(state.albumAssignments).filter(([itemKey]) => validKeys.has(normalizeFileId(itemKey)))
   );
 
   if (isSameRecord(nextAssignments, state.albumAssignments)) {
@@ -7382,7 +7405,7 @@ function syncAlbumCovers(items = getAllItems()) {
         // Album has no items loaded — don't prune the cover, items may not be loaded yet
         return true;
       }
-      return albumItemKeys.has(normalizeText(itemKey));
+      return albumItemKeys.has(normalizeFileId(itemKey));
     })
   );
 
@@ -7403,7 +7426,7 @@ function getSelectedItems(items = getAccessibleItems()) {
 function getDownloadableItems(items = []) {
   const seenKeys = new Set();
   return safeArray(items).filter((item) => {
-    const sourceId = normalizeText(item?.sourceId);
+    const sourceId = normalizeFileId(item?.sourceId);
     if (!sourceId) {
       return false;
     }
@@ -7421,7 +7444,7 @@ function triggerBrowserDownload(item) {
     return false;
   }
 
-  const sourceId = normalizeText(item?.sourceId);
+  const sourceId = normalizeFileId(item?.sourceId);
   if (!sourceId) {
     return false;
   }
@@ -8103,7 +8126,7 @@ function loadStringRecordFromApi(value) {
   return Object.fromEntries(
     Object.entries(value)
       .map(([entryKey, entryValue]) => {
-        const normalizedKey = normalizeText(entryKey);
+        const normalizedKey = normalizeFileId(entryKey);
         if (Array.isArray(entryValue)) {
           const normalized = entryValue.map((v) => normalizeText(v)).filter(Boolean);
           return [normalizedKey, normalized.length ? normalized : null];
@@ -8121,13 +8144,13 @@ function loadAlbumCoverRecordFromApi(value) {
   }
   return Object.fromEntries(
     Object.entries(value)
-      .map(([albumName, itemKey]) => [normalizeAlbumKey(albumName), normalizeText(itemKey)])
+      .map(([albumName, itemKey]) => [normalizeAlbumKey(albumName), normalizeFileId(itemKey)])
       .filter(([albumName, itemKey]) => albumName && itemKey)
   );
 }
 
 function loadFavoriteSetFromApi(values) {
-  return new Set(Array.isArray(values) ? values.map((value) => normalizeText(value)).filter(Boolean) : []);
+  return new Set(Array.isArray(values) ? values.map((value) => normalizeFileId(value)).filter(Boolean) : []);
 }
 
 function hasPersistedPlaylistData(snapshot) {
@@ -9461,7 +9484,7 @@ function removeSelectionFromAlbum() {
   const removedKeys = new Set(selectedItems.map((item) => getPersistentItemKey(item)).filter(Boolean));
   const nextAssignments = {};
   for (const [fileId, value] of Object.entries(state.albumAssignments)) {
-    if (!removedKeys.has(normalizeText(fileId))) {
+    if (!removedKeys.has(normalizeFileId(fileId))) {
       nextAssignments[fileId] = value;
     } else {
       const names = Array.isArray(value) ? value : [value];

@@ -337,7 +337,9 @@ const app = new Hono();
 const FUNCTION_PREFIXES = ['/api/', '/upload', '/file/', '/dav/', '/random', '/dashboard'];
 
 function isFunctionPath(pathname) {
-    return FUNCTION_PREFIXES.some(prefix => pathname.startsWith(prefix));
+    return pathname === '/health'
+        || pathname === '/health.html'
+        || FUNCTION_PREFIXES.some(prefix => pathname.startsWith(prefix));
 }
 
 // Functions 路由处理 - 处理所有 HTTP 方法

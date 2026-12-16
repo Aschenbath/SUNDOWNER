@@ -118,4 +118,48 @@ describe('playlistsStore persistence', () => {
     });
     assert.deepEqual(secondRead, firstRead);
   });
+
+  for (const [storageName, createEnv] of [['KV', createFallbackEnv], ['hybrid D1', createHybridEnv]]) {
+    it(`preserves distinct file ids with repeated whitespace in ${storageName} snapshots`, async () => {
+      const env = createEnv();
+      const playlistAssignments = {
+        'Music/01  track.mp3': ['Night'],
+        'Music/01 track.mp3': ['Focus'],
+        'Music/02\ttrack.mp3': ['Night'],
+      };
+
+      await replacePersistedPlaylistState(env, {
+        playlistNames: ['Night', 'Focus'],
+        playlistAssignments,
+      });
+
+      assert.deepEqual((await getPersistedPlaylistState(env)).playlistAssignments, playlistAssignments);
+    });
+
+    it(`adds and removes only the exact file id in ${storageName} playlists`, async () => {
+      const env = createEnv();
+      const spacedFileId = 'Music/01  track.mp3';
+      const singleSpaceFileId = 'Music/01 track.mp3';
+      await createPersistedPlaylist(env, 'Night');
+      await applyPersistedPlaylistTrackMutation(env, 'Night', {
+        action: 'add',
+        fileIds: [spacedFileId, singleSpaceFileId],
+      });
+
+      assert.deepEqual((await getPersistedPlaylistState(env)).playlistAssignments, {
+        [spacedFileId]: ['Night'],
+        [singleSpaceFileId]: ['Night'],
+      });
+
+      await applyPersistedPlaylistTrackMutation(env, 'Night', {
+        action: 'remove',
+        fileIds: [singleSpaceFileId],
+      });
+      await renamePersistedPlaylist(env, 'Night', 'Late Night');
+
+      assert.deepEqual((await getPersistedPlaylistState(env)).playlistAssignments, {
+        [spacedFileId]: ['Late Night'],
+      });
+    });
+  }
 });

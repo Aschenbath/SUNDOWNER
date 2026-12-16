@@ -204,4 +204,42 @@ describe('albumsStore fallback persistence', () => {
     assert.deepEqual(secondRead.albumCovers, { trips: 'fileA' });
     assert.deepEqual(secondRead.favorites, ['fileB']);
   });
+
+  for (const [storageName, createEnv] of [['KV', createFallbackEnv], ['hybrid D1', createHybridEnv]]) {
+    it(`preserves exact file ids in ${storageName} album membership, covers, and favorites`, async () => {
+      const env = createEnv();
+      const spacedFileId = 'Photos/a  b.jpg';
+      const singleSpaceFileId = 'Photos/a b.jpg';
+      const albumAssignments = {
+        [spacedFileId]: ['Trips'],
+        [singleSpaceFileId]: ['Trips'],
+      };
+      await replacePersistedAlbumState(env, {
+        albumNames: ['Trips'],
+        albumAssignments,
+        albumCovers: { trips: spacedFileId },
+        favorites: [spacedFileId, singleSpaceFileId],
+      });
+
+      const beforeRemoval = await getPersistedAlbumState(env);
+      assert.deepEqual(beforeRemoval.albumAssignments, albumAssignments);
+      assert.deepEqual(beforeRemoval.albumCovers, { trips: spacedFileId });
+      assert.deepEqual(beforeRemoval.favorites.sort(), [spacedFileId, singleSpaceFileId].sort());
+
+      await applyPersistedAlbumFileMutation(env, 'Trips', {
+        mode: 'remove',
+        fileIds: [singleSpaceFileId],
+      });
+      await applyPersistedAlbumFileMutation(env, '__favorites__', {
+        mode: 'remove',
+        fileIds: [singleSpaceFileId],
+      });
+
+      const afterRemoval = await getPersistedAlbumState(env);
+      assert.deepEqual(afterRemoval.albumAssignments, { [spacedFileId]: ['Trips'] });
+      assert.deepEqual(afterRemoval.albumCovers, { trips: spacedFileId });
+      assert.deepEqual(afterRemoval.favorites, [spacedFileId]);
+      assert.deepEqual((await getPersistedAlbumFiles(env, 'Trips')).fileIds, [spacedFileId]);
+    });
+  }
 });

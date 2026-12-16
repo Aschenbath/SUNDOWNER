@@ -146,6 +146,83 @@ describe('API Cache', () => {
 
       assert.equal(delayedKV.storage.has('test-key-race'), false);
     });
+
+    it('does not restore a stale snapshot when its fetch finishes after invalidation', async () => {
+      const key = 'test-key-fetch-race';
+      let releaseFetch;
+      let notifyFetchStarted;
+      const fetchStarted = new Promise((resolve) => {
+        notifyFetchStarted = resolve;
+      });
+      const oldRead = getCachedOrFetch(mockKV, key, () => {
+        notifyFetchStarted();
+        return new Promise((resolve) => {
+          releaseFetch = resolve;
+        });
+      });
+
+      await fetchStarted;
+      await invalidateCache(mockKV, key);
+      releaseFetch({ playlistNames: ['Before edit'] });
+      assert.deepEqual(await oldRead, { playlistNames: ['Before edit'] });
+
+      const afterEdit = { playlistNames: ['After edit'] };
+      assert.deepEqual(await getCachedOrFetch(mockKV, key, async () => afterEdit), afterEdit);
+      assert.deepEqual(await getCachedOrFetch(mockKV, key, () => {
+        throw new Error('Fresh data should remain cached');
+      }), afterEdit);
+    });
+
+    it('does not invalidate an in-flight fetch in another KV namespace', async () => {
+      const key = 'test-key-shared-namespaces';
+      const otherKV = { ...mockKV, storage: new Map() };
+      let releaseFetch;
+      let notifyFetchStarted;
+      const fetchStarted = new Promise((resolve) => {
+        notifyFetchStarted = resolve;
+      });
+      const pendingRead = getCachedOrFetch(mockKV, key, () => {
+        notifyFetchStarted();
+        return new Promise((resolve) => {
+          releaseFetch = resolve;
+        });
+      });
+
+      await fetchStarted;
+      await invalidateCache(otherKV, key);
+      releaseFetch({ data: 'unchanged namespace' });
+      await pendingRead;
+
+      assert.deepEqual(await getCachedOrFetch(mockKV, key, () => {
+        throw new Error('The other namespace must not prevent caching');
+      }), { data: 'unchanged namespace' });
+    });
+
+    it('does not wait for a pending write in another KV namespace', async () => {
+      const key = 'test-key-pending-namespaces';
+      let releasePut;
+      const delayedKV = {
+        ...mockKV,
+        storage: new Map(),
+        async put(cacheKey, value) {
+          await new Promise((resolve) => {
+            releasePut = resolve;
+          });
+          this.storage.set(cacheKey, value);
+        },
+      };
+      const otherKV = { ...mockKV, storage: new Map([[key, JSON.stringify({ data: 'old' })]]) };
+      await getCachedOrFetch(delayedKV, key, async () => ({ data: 'separate write' }));
+
+      const invalidation = invalidateCache(otherKV, key);
+      try {
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(otherKV.storage.has(key), false);
+      } finally {
+        releasePut();
+        await invalidation;
+      }
+    });
   });
 
   describe('Cache key helpers', () => {

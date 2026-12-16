@@ -35,7 +35,7 @@ function normalizeAlbumLookup(value) {
 }
 
 function normalizeFileId(value) {
-  return normalizeText(value);
+  return String(value ?? '').trim();
 }
 
 function dedupeAlbumNames(values) {

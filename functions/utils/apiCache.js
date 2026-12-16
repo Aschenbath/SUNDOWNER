@@ -34,31 +34,46 @@ export const CACHE_CONFIG = {
   },
 };
 
-const pendingCacheWrites = new Map();
+const cacheStatesByNamespace = new WeakMap();
 
-function trackPendingCacheWrite(cacheKey, writePromise) {
-  let pendingWrites = pendingCacheWrites.get(cacheKey);
-  if (!pendingWrites) {
-    pendingWrites = new Set();
-    pendingCacheWrites.set(cacheKey, pendingWrites);
+function acquireCacheState(kv, cacheKey) {
+  let states = cacheStatesByNamespace.get(kv);
+  if (!states) {
+    states = new Map();
+    cacheStatesByNamespace.set(kv, states);
   }
+  let state = states.get(cacheKey);
+  if (!state) {
+    state = { generation: 0, pendingWrites: new Set(), activeOperations: 0, states, cacheKey };
+    states.set(cacheKey, state);
+  }
+  state.activeOperations += 1;
+  return state;
+}
 
+function pruneCacheState(state) {
+  if (state.activeOperations === 0 && state.pendingWrites.size === 0
+    && state.states.get(state.cacheKey) === state) {
+    state.states.delete(state.cacheKey);
+  }
+}
+
+function releaseCacheState(state) {
+  state.activeOperations -= 1;
+  pruneCacheState(state);
+}
+
+function trackPendingCacheWrite(state, writePromise) {
   const tracked = Promise.resolve(writePromise).finally(() => {
-    pendingWrites.delete(tracked);
-    if (pendingWrites.size === 0) {
-      pendingCacheWrites.delete(cacheKey);
-    }
+    state.pendingWrites.delete(tracked);
+    pruneCacheState(state);
   });
-  pendingWrites.add(tracked);
+  state.pendingWrites.add(tracked);
   return tracked;
 }
 
-async function waitForPendingCacheWrites(cacheKey) {
-  const pendingWrites = pendingCacheWrites.get(cacheKey);
-  if (!pendingWrites || pendingWrites.size === 0) {
-    return;
-  }
-  await Promise.allSettled([...pendingWrites]);
+async function waitForPendingCacheWrites(state) {
+  await Promise.allSettled([...state.pendingWrites]);
 }
 
 /**
@@ -75,6 +90,8 @@ export async function getCachedOrFetch(kv, cacheKey, fetcher, ttl = 60) {
     return fetcher();
   }
 
+  const state = acquireCacheState(kv, cacheKey);
+  const generation = state.generation;
   try {
     // Try to get from cache
     const cached = await kv.get(cacheKey, { type: 'json' });
@@ -87,19 +104,23 @@ export async function getCachedOrFetch(kv, cacheKey, fetcher, ttl = 60) {
     console.log(`[Cache] Miss: ${cacheKey}`);
     const data = await fetcher();
 
-    // Store in cache (fire and forget)
-    const writePromise = kv.put(cacheKey, JSON.stringify(data), {
-      expirationTtl: ttl,
-    }).catch(err => {
-      console.warn(`[Cache] Failed to store: ${cacheKey}`, err);
-    });
-    trackPendingCacheWrite(cacheKey, writePromise);
+    // A mutation may have invalidated this snapshot while the fetch was pending.
+    if (state.generation === generation) {
+      const writePromise = kv.put(cacheKey, JSON.stringify(data), {
+        expirationTtl: ttl,
+      }).catch(err => {
+        console.warn(`[Cache] Failed to store: ${cacheKey}`, err);
+      });
+      trackPendingCacheWrite(state, writePromise);
+    }
 
     return data;
   } catch (error) {
     console.error(`[Cache] Error: ${cacheKey}`, error);
     // On error, fetch directly
     return fetcher();
+  } finally {
+    releaseCacheState(state);
   }
 }
 
@@ -111,12 +132,16 @@ export async function getCachedOrFetch(kv, cacheKey, fetcher, ttl = 60) {
 export async function invalidateCache(kv, cacheKey) {
   if (!kv) return;
 
+  const state = acquireCacheState(kv, cacheKey);
   try {
-    await waitForPendingCacheWrites(cacheKey);
+    state.generation += 1;
+    await waitForPendingCacheWrites(state);
     await kv.delete(cacheKey);
     console.log(`[Cache] Invalidated: ${cacheKey}`);
   } catch (error) {
     console.warn(`[Cache] Failed to invalidate: ${cacheKey}`, error);
+  } finally {
+    releaseCacheState(state);
   }
 }
 

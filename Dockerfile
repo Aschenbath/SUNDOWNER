@@ -12,5 +12,6 @@ RUN npm install --omit=dev && \
     apt-get purge -y --auto-remove python3 make g++ && \
     rm -rf /root/.npm /tmp/*
 
+ENV PORT=8080
 EXPOSE 8080
 CMD ["node", "--import", "./server/register.mjs", "server/index.js"]
