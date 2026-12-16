@@ -1112,6 +1112,7 @@ let momentsStatePromise = null;
 let momentsPickerItemsCache = [];
 let momentsPickerItemsSignature = '';
 let momentsSaveSequence = 0;
+const momentsMutationQueues = new Map();
 let draggedMomentDraftIndex = -1;
 let mindMutationQueue = Promise.resolve();
 let mindVisitStickyMessages = [];
@@ -6121,7 +6122,9 @@ function applyMomentsPayload(payload = {}, { preserveSelection = false } = {}) {
   const nextSelectedDate = preserveSelection
     ? chooseMomentSelectedDate(posts)
     : (normalizeText(state.momentsSelectedDate) || chooseMomentSelectedDate(posts));
-  setMomentSelectedDate(nextSelectedDate, { syncMonth: true });
+  setMomentSelectedDate(nextSelectedDate, {
+    syncMonth: !preserveSelection || !state.momentsCalendarMonth || nextSelectedDate !== state.momentsSelectedDate,
+  });
 }
 
 function readCachedMomentsPayload() {
@@ -6207,19 +6210,19 @@ function getMomentPostById(postId = '') {
 }
 
 function getMomentPayloadSignature(payload = {}) {
-  return [
-    normalizeText(payload.body),
+  return JSON.stringify([
+    String(payload.body ?? '').replace(/\r\n?/g, '\n').trim(),
     normalizeText(payload.date),
-    safeArray(payload.existingFileIds).map((fileId) => normalizeText(fileId)).join('\u001f'),
-    safeArray(payload.uploadFiles).map((file) => normalizeText(file?.name || '')).join('\u001f')
-  ].join('\u001e');
+    safeArray(payload.existingFileIds).map((fileId) => normalizeFileId(fileId)),
+    safeArray(payload.uploadFiles).map((file) => normalizeFileId(file?.name || ''))
+  ]);
 }
 
 function getMomentPostSignature(post = null) {
   return getMomentPayloadSignature({
     body: post?.body,
     date: post?.date,
-    existingFileIds: safeArray(post?.attachments).map((attachment) => normalizeText(attachment?.fileId)),
+    existingFileIds: safeArray(post?.attachments).map((attachment) => normalizeFileId(attachment?.fileId)),
     uploadFiles: []
   });
 }
@@ -6239,8 +6242,17 @@ function applyOptimisticMomentEdit(post, payload) {
   if (!post?.id) {
     return null;
   }
-  const existingAttachments = safeArray(post.attachments)
-    .filter((attachment) => payload.existingFileIds.includes(normalizeText(attachment?.fileId)));
+  const attachmentsById = new Map(safeArray(post.attachments)
+    .map((attachment) => [normalizeFileId(attachment?.fileId), attachment]));
+  safeArray(state.momentsDraftAttachments).forEach((attachment) => {
+    const fileId = normalizeFileId(attachment?.fileId);
+    if (attachment.source === 'existing' && fileId && !attachmentsById.has(fileId)) {
+      attachmentsById.set(fileId, { fileId, metadata: attachment.metadata });
+    }
+  });
+  const existingAttachments = payload.existingFileIds
+    .map((fileId) => attachmentsById.get(normalizeFileId(fileId)))
+    .filter(Boolean);
   return normalizeMomentPosts([{
     ...post,
     body: payload.body,
@@ -6251,7 +6263,7 @@ function applyOptimisticMomentEdit(post, payload) {
   }])[0] || null;
 }
 
-function replaceMomentPostLocally(post) {
+function replaceMomentPostLocally(post, { preserveSelection = false } = {}) {
   if (!post?.id) {
     return;
   }
@@ -6260,18 +6272,106 @@ function replaceMomentPostLocally(post) {
     ...state.momentsPosts.filter((current) => normalizeText(current?.id) !== normalizeText(post.id))
   ]);
   state.momentsDatesWithPhotos = buildMomentsDatesWithPhotos(state.momentsPosts);
-  setMomentSelectedDate(post.date || chooseMomentSelectedDate(state.momentsPosts), { syncMonth: true });
+  if (!preserveSelection) {
+    setMomentSelectedDate(post.date || chooseMomentSelectedDate(state.momentsPosts), { syncMonth: true });
+  }
   state.momentsHydrated = true;
 }
 
+function enqueueMomentMutation(postId, previousPost, task, errorMessage) {
+  const normalizedId = normalizeText(postId);
+  const entry = momentsMutationQueues.get(normalizedId) || {
+    confirmedPost: previousPost,
+    promise: Promise.resolve(),
+  };
+  const saveSequence = momentsSaveSequence += 1;
+  state.momentsSaveSequences.set(normalizedId, saveSequence);
+  momentsMutationQueues.set(normalizedId, entry);
+
+  // Serialize each post's writes at the server too. A sequence check alone
+  // protects the UI but still lets an older request overwrite a newer save.
+  const saving = entry.promise.catch(() => undefined).then(task).then((savedPost) => {
+    entry.confirmedPost = savedPost;
+    if (state.momentsSaveSequences.get(normalizedId) === saveSequence) {
+      if (savedPost) {
+        replaceMomentPostLocally(savedPost, { preserveSelection: true });
+      }
+      persistMomentsPayload();
+      if (state.primaryFilter === 'Moments' && savedPost) {
+        patchMomentsPostSaveResult(savedPost);
+      }
+    }
+    return true;
+  }).catch((error) => {
+    if (state.momentsSaveSequences.get(normalizedId) === saveSequence) {
+      // Restore the last confirmed version of this post, retaining changes
+      // and deletions in the rest of the feed and the user's current draft.
+      if (entry.confirmedPost) {
+        replaceMomentPostLocally(entry.confirmedPost, { preserveSelection: true });
+      }
+      state.momentsError = error?.message || errorMessage;
+      persistMomentsPayload();
+      if (state.primaryFilter === 'Moments') {
+        renderMomentsState();
+      } else {
+        showToast(state.momentsError);
+      }
+    }
+    return false;
+  }).finally(() => {
+    if (state.momentsSaveSequences.get(normalizedId) === saveSequence) {
+      state.momentsSaveSequences.delete(normalizedId);
+      momentsMutationQueues.delete(normalizedId);
+    }
+  });
+  entry.promise = saving;
+  return saving;
+}
+
 function patchMomentsPostSaveResult(post = null) {
-  if (post?.id && patchMomentsPostCard(post.id)) {
+  if (post?.id && normalizeText(state.momentsEditingPostId) === normalizeText(post.id)) {
+    // The user may already be editing this card again while its earlier save
+    // finishes. Keep the live editor node, selection and draft intact.
     if (!patchMomentsSelectedDateView()) {
-      render();
+      renderMomentsState();
     }
     return;
   }
+  if (post?.id && patchMomentsPostCard(post.id)) {
+    if (!patchMomentsSelectedDateView()) {
+      renderMomentsState();
+    }
+    return;
+  }
+  renderMomentsState();
+}
+
+function renderMomentsState() {
+  if (!refs.root || state.primaryFilter !== 'Moments') {
+    return;
+  }
+  const activeInput = document.activeElement;
+  const draftFocus = activeInput instanceof HTMLTextAreaElement && activeInput.hasAttribute('data-moments-draft-input')
+    ? {
+        editingPostId: state.momentsEditingPostId,
+        start: activeInput.selectionStart,
+        end: activeInput.selectionEnd,
+        direction: activeInput.selectionDirection,
+        scrollTop: activeInput.scrollTop,
+      }
+    : null;
   render();
+  if (draftFocus && draftFocus.editingPostId === state.momentsEditingPostId) {
+    const selector = draftFocus.editingPostId
+      ? '[data-moment-editor] [data-moments-draft-input]'
+      : '[data-moments-composer] [data-moments-draft-input]';
+    const input = refs.root.querySelector(selector);
+    if (input instanceof HTMLTextAreaElement) {
+      input.focus({ preventScroll: true });
+      input.setSelectionRange(draftFocus.start, draftFocus.end, draftFocus.direction);
+      input.scrollTop = draftFocus.scrollTop;
+    }
+  }
 }
 
 function clearMomentsError({ shouldRender = false } = {}) {
@@ -6322,25 +6422,36 @@ async function loadMoments({ forceRender = false, background = false } = {}) {
   }
   state.momentsLoading = true;
   if (forceRender && refs.root && state.primaryFilter === 'Moments') {
-    render();
+    renderMomentsState();
   }
+  let shouldRenderResult = forceRender;
+  const sequenceAtRequestStart = momentsSaveSequence;
+  const hadPendingMutation = state.momentsSaveSequences.size > 0 || state.momentsPublishing || Boolean(state.momentsEditingPostId);
   momentsStatePromise = fetchMomentsJson('/api/manage/moments')
     .then((payload) => {
+      if (hadPendingMutation || sequenceAtRequestStart !== momentsSaveSequence || state.momentsEditingPostId) {
+        return payload;
+      }
       applyMomentsPayload(payload, { preserveSelection: true });
       persistMomentsPayload({ posts: state.momentsPosts, datesWithPhotos: state.momentsDatesWithPhotos });
       state.momentsHydrated = true;
       state.momentsError = '';
+      shouldRenderResult = true;
       return payload;
     })
     .catch((error) => {
+      if (hadPendingMutation || sequenceAtRequestStart !== momentsSaveSequence || state.momentsEditingPostId) {
+        return null;
+      }
       state.momentsError = error?.message || 'Failed to load Moments.';
+      shouldRenderResult = true;
       throw error;
     })
     .finally(() => {
       state.momentsLoading = false;
       momentsStatePromise = null;
-      if (forceRender && refs.root && state.primaryFilter === 'Moments') {
-        render();
+      if (shouldRenderResult && refs.root && state.primaryFilter === 'Moments') {
+        renderMomentsState();
       }
     });
   return momentsStatePromise;
@@ -6707,8 +6818,16 @@ function buildMomentFormData() {
 }
 
 async function publishMoment() {
+  if (state.momentsPublishing) {
+    return;
+  }
   const editingPostId = state.momentsEditingPostId;
   const editingPost = editingPostId ? getMomentPostById(editingPostId) : null;
+  if (editingPostId && !editingPost) {
+    state.momentsError = 'This Moment is no longer available.';
+    render();
+    return;
+  }
   const { payload, formData } = buildMomentFormData();
   if (!payload.body && payload.existingFileIds.length === 0 && payload.uploadFiles.length === 0) {
     state.momentsError = 'Moment body or at least one photo is required';
@@ -6722,45 +6841,37 @@ async function publishMoment() {
   if (editingPost) {
     const optimisticPost = applyOptimisticMomentEdit(editingPost, payload);
     if (optimisticPost) {
-      const saveSequence = momentsSaveSequence += 1;
-      state.momentsSaveSequences.set(normalizeText(editingPostId), saveSequence);
-      const previousPosts = state.momentsPosts;
-      const previousDatesWithPhotos = { ...state.momentsDatesWithPhotos };
-      const previousSelectedDate = state.momentsSelectedDate;
       replaceMomentPostLocally(optimisticPost);
       clearMomentDraft({ shouldRender: false });
       patchMomentsPostSaveResult(optimisticPost);
-      fetchMomentsJson(`/api/manage/moments?id=${encodeURIComponent(editingPostId)}`, {
-        method: 'PATCH',
-        body: formData,
-        headers: {},
-      }).then((response) => {
+      void enqueueMomentMutation(editingPostId, editingPost, async () => {
+        const response = await fetchMomentsJson(`/api/manage/moments?id=${encodeURIComponent(editingPostId)}`, {
+          method: 'PATCH',
+          body: formData,
+          headers: {},
+        });
         const savedPosts = normalizeMomentPosts(response?.post ? [response.post] : []);
         const savedPost = savedPosts[0] || null;
-        if (state.momentsSaveSequences.get(normalizeText(editingPostId)) !== saveSequence) {
-          return;
+        if (!savedPost || savedPost.id !== editingPostId) {
+          throw new Error('Failed to save Moment.');
         }
-        state.momentsSaveSequences.delete(normalizeText(editingPostId));
-        if (savedPost) {
-          replaceMomentPostLocally(savedPost);
-          patchMomentsPostSaveResult(savedPost);
-          persistMomentsPayload({ posts: state.momentsPosts, datesWithPhotos: state.momentsDatesWithPhotos });
+        return savedPost;
+      }, 'Failed to save Moment.').then((saved) => {
+        if (saved && payload.uploadFiles.length > 0) {
+          void performSyncLiveMedia({ forceRender: false });
         }
-        void performSyncLiveMedia({ forceRender: false });
-      }).catch((error) => {
-        if (state.momentsSaveSequences.get(normalizeText(editingPostId)) !== saveSequence) {
-          return;
-        }
-        state.momentsSaveSequences.delete(normalizeText(editingPostId));
-        state.momentsPosts = previousPosts;
-        state.momentsDatesWithPhotos = previousDatesWithPhotos;
-        setMomentSelectedDate(previousSelectedDate, { syncMonth: true });
-        state.momentsError = error?.message || 'Failed to save Moment.';
-        render();
       });
       return;
     }
   }
+  const submittedDraft = {
+    body: state.momentsDraftBody,
+    date: state.momentsDraftDate,
+    attachments: state.momentsDraftAttachments,
+    selectedDate: state.momentsSelectedDate,
+    calendarMonth: state.momentsCalendarMonth,
+  };
+  momentsSaveSequence += 1;
   state.momentsPublishing = true;
   state.momentsError = '';
   render();
@@ -6772,53 +6883,55 @@ async function publishMoment() {
     });
     const createdPosts = normalizeMomentPosts(response?.post ? [response.post] : []);
     const createdPost = createdPosts[0] || null;
-    if (createdPost) {
-      state.momentsPosts = normalizeMomentPosts([createdPost, ...state.momentsPosts.filter((post) => post.id !== createdPost.id)]);
-      state.momentsDatesWithPhotos = buildMomentsDatesWithPhotos(state.momentsPosts);
-      setMomentSelectedDate(createdPost.date || chooseMomentSelectedDate(state.momentsPosts), { syncMonth: true });
+    if (!createdPost?.id) {
+      throw new Error('Failed to publish Moment.');
     }
-    clearMomentDraft({ shouldRender: false });
+    const draftUnchanged = !state.momentsEditingPostId
+      && state.momentsDraftBody === submittedDraft.body
+      && state.momentsDraftDate === submittedDraft.date
+      && state.momentsDraftAttachments === submittedDraft.attachments;
+    replaceMomentPostLocally(createdPost, {
+      preserveSelection: !draftUnchanged
+        || state.momentsSelectedDate !== submittedDraft.selectedDate
+        || state.momentsCalendarMonth !== submittedDraft.calendarMonth,
+    });
+    if (draftUnchanged) {
+      clearMomentDraft({ shouldRender: false });
+    }
     state.momentsPublishing = false;
     state.momentsHydrated = true;
-    if (editingPostId && createdPost && patchMomentsPostCard(createdPost.id)) {
-      if (!patchMomentsSelectedDateView()) {
-        render();
-      }
-    } else {
-      render();
+    persistMomentsPayload();
+    if (state.primaryFilter === 'Moments') {
+      renderMomentsState();
     }
-    void performSyncLiveMedia({ forceRender: false });
+    if (payload.uploadFiles.length > 0) {
+      void performSyncLiveMedia({ forceRender: false });
+    }
   } catch (error) {
     state.momentsPublishing = false;
     state.momentsError = error?.message || 'Failed to publish Moment.';
-    render();
+    renderMomentsState();
   }
 }
 
 async function deleteMomentById(momentId) {
   const normalizedId = normalizeText(momentId);
-  if (!normalizedId) {
+  const existingPost = getMomentPostById(normalizedId);
+  if (!existingPost) {
     return;
   }
-  const existingPosts = state.momentsPosts;
-  const existingDatesWithPhotos = { ...state.momentsDatesWithPhotos };
-  const existingSelectedDate = state.momentsSelectedDate;
-  const nextPosts = existingPosts.filter((post) => normalizeText(post?.id) !== normalizedId);
+  const nextPosts = state.momentsPosts.filter((post) => normalizeText(post?.id) !== normalizedId);
   state.momentsPosts = nextPosts;
   state.momentsDatesWithPhotos = buildMomentsDatesWithPhotos(nextPosts);
   setMomentSelectedDate(chooseMomentSelectedDate(nextPosts), { syncMonth: true });
+  state.momentsError = '';
   render();
-  try {
+  return enqueueMomentMutation(normalizedId, existingPost, async () => {
     await fetchMomentsJson(`/api/manage/moments?id=${encodeURIComponent(normalizedId)}`, {
       method: 'DELETE',
     });
-  } catch (error) {
-    state.momentsPosts = existingPosts;
-    state.momentsDatesWithPhotos = existingDatesWithPhotos;
-    setMomentSelectedDate(existingSelectedDate, { syncMonth: true });
-    state.momentsError = error?.message || 'Failed to delete Moment.';
-    render();
-  }
+    return null;
+  }, 'Failed to delete Moment.');
 }
 
 function inferVideoCategory(metadata, type) {

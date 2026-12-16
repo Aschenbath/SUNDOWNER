@@ -113,6 +113,13 @@ npm run capture:readme
 - Album and playlist cache invalidation prevents an older in-flight read from refilling the cache after a mutation in the same runtime instance. Tracking is isolated per KV namespace and released after active operations finish. This does not change KV consistency between runtime instances.
 - Behaviour regressions are covered by `mindState`, `mediaCollectionState`, `albumsStore`, `playlistsStore` and `apiCache` tests, including queued responses and both KV and hybrid D1 storage.
 
+### Moments saves
+
+- Editing still updates the card immediately and closes an unchanged draft silently. Writes to the same post, including deletion, now run in order in the background; different posts save concurrently. Previously, a failed operation restored the entire old feed, and an earlier edit could restore a deleted post. Failures now restore only that post's last confirmed version.
+- First visits and background list refreshes now update the visible feed, rather than only updating state/cache and waiting for another interaction. Refreshes preserve the composer focus and caret. List responses that overlap local writes or an active inline editor are ignored; save completions preserve the current draft and calendar position, and successful creation and deletion update the local cache. This ordering applies within one open page; it does not add cross-device conflict resolution or a persistent offline queue.
+- Change detection preserves line breaks and whitespace inside photo IDs. Reordering or adding existing library photos updates the card immediately. Text, date and existing-photo edits no longer trigger a full media-library refresh; a new photo upload still refreshes it in the background.
+- `momentsMutationState` exercises delayed reads, consecutive saves and failures, edit/delete ordering, draft preservation and cache updates. Browser checks use isolated synthetic data; these checks do not measure production upload latency.
+
 ## Storage Model
 
 Cloudflare binding names are part of the project contract:

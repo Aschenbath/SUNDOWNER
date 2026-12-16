@@ -251,8 +251,6 @@ describe('Moments app helpers', () => {
   it('keeps Moment edit saves local-first without blocking on a visible saving state', () => {
     assert.match(appSource, /function applyOptimisticMomentEdit\(post, payload\)/);
     assert.match(appSource, /let momentsSaveSequence = 0;/);
-    assert.match(appSource, /state\.momentsSaveSequences\.set\(normalizeText\(editingPostId\), saveSequence\);/);
-    assert.match(appSource, /if \(state\.momentsSaveSequences\.get\(normalizeText\(editingPostId\)\) !== saveSequence\) \{\s+return;\s+\}/);
     assert.match(appSource, /const optimisticPost = applyOptimisticMomentEdit\(editingPost, payload\);/);
     assert.match(appSource, /clearMomentDraft\(\{ shouldRender: false \}\);\s+patchMomentsPostSaveResult\(optimisticPost\);/);
     assert.doesNotMatch(appSource, /state\.momentsPublishing = true;\s+state\.momentsError = '';\s+render\(\);\s+try \{\s+const requestUrl = state\.momentsEditingPostId/);

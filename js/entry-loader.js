@@ -3,7 +3,7 @@
   var search = window.location.search || '';
   var hash = window.location.hash || '';
   var mediaPreloadHrefs = [
-    '/js/media-library/app.js?v=368',
+    '/js/media-library/app.js?v=369',
     '/js/media-library/components.js?v=130',
     '/js/media-library/films-components.js?v=82',
     '/js/theme-system.js?v=2'
@@ -96,7 +96,7 @@
     mediaPreloadHrefs.forEach(function (href) {
       appendLink('modulepreload', href);
     });
-    loadScript('/js/media-library/app.js?v=368', null, null, 'module');
+    loadScript('/js/media-library/app.js?v=369', null, null, 'module');
   }
 
   if (shouldLoadMediaLibrary()) {
